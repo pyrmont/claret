@@ -2,6 +2,3 @@
 /_build/
 /_system/
 .DS_Store
-
-# Local checkout of the Persimmon C library; the path is machine-specific.
-/persimmon

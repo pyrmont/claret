@@ -1,0 +1,28 @@
+; Count words without mutating the map accumulated by reduce.
+
+(def sample
+  ["red", "green", "blue", "green", "red", "green"])
+
+(defn tally
+  [counts word]
+  (assoc counts word (inc (or (counts word) 0))))
+
+(defn frequencies
+  [words]
+  (reduce tally {} words))
+
+(defn main
+  [& arguments]
+  (def supplied (drop 1 arguments)) ; the first argument is the script path
+  (def words
+    (if (empty? supplied)
+      sample
+      (into [] supplied)))
+  (def counts (frequencies words))
+  (def repeated
+    (filter #(< 1 (counts $)) (keys counts)))
+
+  (print "words      " (string/format "%q" words))
+  (print "counts     " (string/format "%q" counts))
+  (print "repeated   " (string/format "%q" repeated))
+  (print "types      " (type words) " " (type counts) " " (type repeated)))

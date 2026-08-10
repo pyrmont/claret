@@ -1,0 +1,17 @@
+; A Claret module imported by Janet and other Claret modules.
+
+(def vector [1, 2, 3])
+(def map {:answer 42})
+(def set #{1, 2, 3})
+(def list #list [1, 2, 3])
+(def array ![1, 2, 3])
+(def table !{:answer 42})
+(def tuple #tuple [1, 2, 3])
+(def struct #struct {:answer 42})
+
+(def dropped (drop 1 vector))
+(def matched (match vector [a b c] (+ a b c) _ nil))
+(def spliced [0, |vector, 4])
+(def quoted-splice '|vector)
+
+(defn double [x] (* x 2))

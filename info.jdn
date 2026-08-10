@@ -1,0 +1,57 @@
+{:name "claret"
+ :version "DEVEL"
+ :description "A Janet dialect with persistent immutable collection literals"
+ :author "Michael Camilleri"
+ :license "MIT"
+ :url "https://github.com/pyrmont/claret"
+ :repo "git+https://github.com/pyrmont/claret"
+ :dependencies []
+ # include/ and src/ are vendored whole: wrapper.c reaches the public header as
+ # ../../../include/persimmon.h, so the two trees must keep their relative
+ # places. Persimmon called this directory inc/ before c8c3482; renaming it here
+ # is what a vendoring failure of "no such file or directory" means.
+ :vendored [{:name "bestline"
+             :url "https://github.com/jart/bestline"
+             :tag "395fa5d1680a1caaef60d903e71f7ee7a62d292b"
+             :prefix "deps/bestline"
+             :paths ["bestline.c"
+                     "bestline.h"
+                     "LICENSE"]}
+            {:name "persimmon"
+             :url "https://github.com/pyrmont/persimmon"
+             # full SHA: GitHub rejects abbreviated revs on git fetch
+             :tag "c8c3482042a9830cdb37fb825331630c117396f8"
+             :prefix "deps/persimmon"
+             :paths ["include"
+                     "src"
+                     "LICENSE"]}
+            {:name "janet"
+             :url "https://github.com/janet-lang/janet"
+             :tag "0fea20c82182fe661f75b00a8889d801fe2d79b6"
+             :prefix "deps/janet"
+             # Keep the vendor tree clean. The Claret patch is applied to a
+             # disposable copy under _build, never to these sources.
+             :paths ["LICENSE"
+                     "Makefile"
+                     "src"
+                     "tools/patch-header.janet"]}
+            {:name "testament"
+             :url "https://github.com/pyrmont/testament"
+             :prefix "deps/testament"
+             :paths ["lib/testament.janet"
+                     "init.janet"
+                     "LICENSE"]}]
+ # The executable is Janet 1.41.2 with Claret's compiler patch and Persimmon
+ # compiled into the core. bundle/init.janet owns this custom build.
+ :artifacts {:executables [{:name "claret"
+                            :patched-janet? true}]
+             # deps/ is build- and test-only; the reader, prelude, loader and
+             # package entry point are the complete runtime Janet sources.
+             :libraries [{:paths ["lib" "init.janet"]}]
+             :manpages []
+             # :prefix namespaces the install path; :name must stay flat
+             # because spork's out-path flattens separators in build output.
+             :natives []
+             # bin/claret.janet is marshalled into the native executable by
+             # res/tools/embed.janet and launched by src/main.c.
+             :scripts []}}

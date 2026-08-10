@@ -1,0 +1,436 @@
+# Claret's maintained Janet 1.41.2 patch.
+#
+# Supersedes the initial compiler experiment, which substituted JOP_MAKE_ARRAY
+# -- an opcode that already existed -- and so proved the position logic while
+# leaving construction untested. This patch emits an ordinary call to
+# Persimmon's constructor held in a constant slot, so no VM opcode is added
+# and splices, arity checking and tail calls come from janetc_call unchanged.
+# A wholly constant literal is folded and embedded as a constant.
+#
+# Three collection-construction sites in compile.c, all in value position, and
+# one splice-operand boundary in specials.c. compile.h and the VM are untouched:
+# quote and quasiquote still build Janet AST, and a bracket tuple there becomes
+# a vector later, when the code it belongs to is compiled. Converting collection
+# AST inside them instead breaks both macro-generated binding forms and quoted
+# code. The rejected alternatives are recorded in notes/design.md.
+#
+# Applies to janet-lang/janet v1.41.2 at 0fea20c. It assumes Persimmon is copied
+# into the Janet tree at src/persimmon/{include,src}, mirroring the layout in
+# the Persimmon repo so that wrapper.c's ../../../include/persimmon.h still
+# resolves. pp.c also selects Claret-readable collection notation when the same
+# per-environment flag is active. Build with JANET_NO_AMALG=1.
+--- a/Makefile
++++ b/Makefile
+@@ -116,7 +116,7 @@
+ endif
+ 
+ 
+-$(shell mkdir -p build/core build/c build/boot build/mainclient)
++$(shell mkdir -p build/core build/c build/boot build/mainclient build/persimmon/src build/persimmon/src/bind/janet)
+ all: $(JANET_TARGET) $(JANET_STATIC_LIBRARY) build/janet.h
+ ifeq ($(HAS_SHARED), 1)
+ all: $(JANET_LIBRARY)
+@@ -178,7 +178,14 @@
+ 				   src/core/value.c \
+ 				   src/core/vector.c \
+ 				   src/core/vm.c \
+-				   src/core/wrap.c
++				   src/core/wrap.c \
++				   src/persimmon/src/persimmon.c \
++				   src/persimmon/src/persimmon_vector.c \
++				   src/persimmon/src/persimmon_list.c \
++				   src/persimmon/src/persimmon_hamt.c \
++				   src/persimmon/src/persimmon_map.c \
++				   src/persimmon/src/persimmon_set.c \
++				   src/persimmon/src/bind/janet/wrapper.c
+ 
+ JANET_BOOT_SOURCES=src/boot/array_test.c \
+ 				   src/boot/boot.c \
+--- a/src/core/compile.c
++++ b/src/core/compile.c
+@@ -738,6 +738,53 @@
+     }
+     janetc_freeslots(c, slots);
+     return retslot;
++}
++
++/* CLARET. Persimmon's constructors, reached as ordinary C functions because the
++ * library is compiled into the core rather than loaded as a native: the
++ * compiler needs them at compile time, which is far too early for `import`.
++ * JANET_FN gives them external linkage. */
++extern Janet cfun_persimm_vec(int32_t argc, Janet *argv);
++extern Janet cfun_persimm_map(int32_t argc, Janet *argv);
++
++static int janetc_claret(void) {
++    return janet_truthy(janet_dyn("claret"));
++}
++
++/* Emit a call to a Persimmon constructor sitting in a constant slot, rather
++ * than a MAKE_* opcode. There is no opcode that builds a persistent vector and
++ * adding one would mean touching the bytecode format; a call costs none of
++ * that, and splices, arity checks and tail calls are then whatever janetc_call
++ * already does for every other call. */
++static JanetSlot janetc_claret_ctor(JanetFopts opts, JanetCFunction ctor, JanetSlot *slots) {
++    JanetCompiler *c = opts.compiler;
++    int32_t n = janet_v_count(slots);
++
++    /* Fold a wholly constant literal by running the constructor now, the way
++     * janetc_maker folds tuples and structs. Allocating here is safe even
++     * though the result is only held in a JanetSlot, which the collector does
++     * not trace: janet_collect runs from a VM safepoint (vm.c:94) and no
++     * bytecode executes while the compiler has control. */
++    int can_inline = 1;
++    for (int32_t i = 0; i < n; i++) {
++        if (!(slots[i].flags & JANET_SLOT_CONSTANT) ||
++                (slots[i].flags & JANET_SLOT_SPLICED)) {
++            can_inline = 0;
++            break;
++        }
++    }
++    if (can_inline) {
++        Janet *args = janet_smalloc(sizeof(Janet) * (size_t)(n > 0 ? n : 1));
++        for (int32_t i = 0; i < n; i++) args[i] = slots[i].constant;
++        Janet built = ctor(n, args);
++        janet_sfree(args);
++        janetc_freeslots(c, slots);
++        return janetc_cslot(built);
++    }
++
++    /* The form argument is only read to lint named arguments on a Janet
++     * function, so a cfunction head never reaches it. */
++    return janetc_call(opts, slots, janetc_cslot(janet_wrap_cfunction(ctor)), NULL);
+ }
+ 
+ static JanetSlot janetc_maker(JanetFopts opts, JanetSlot *slots, int op) {
+@@ -788,12 +835,15 @@
+                         JOP_MAKE_ARRAY);
+ }
+ 
++/* Only reached for a bracket tuple in VALUE position: a parameter list or a
++ * destructuring pattern is consumed by its own special form and never arrives
++ * here, which is what makes the distinction free at this stage. */
+ static JanetSlot janetc_tuple(JanetFopts opts, Janet x) {
+     JanetCompiler *c = opts.compiler;
+     const Janet *t = janet_unwrap_tuple(x);
+-    return janetc_maker(opts,
+-                        janetc_toslots(c, t, janet_tuple_length(t)),
+-                        JOP_MAKE_TUPLE);
++    JanetSlot *slots = janetc_toslots(c, t, janet_tuple_length(t));
++    if (janetc_claret()) return janetc_claret_ctor(opts, cfun_persimm_vec, slots);
++    return janetc_maker(opts, slots, JOP_MAKE_TUPLE);
+ }
+ 
+ static JanetSlot janetc_tablector(JanetFopts opts, Janet x, int op) {
+@@ -926,7 +976,13 @@
+                 const Janet *tup = janet_unwrap_tuple(x);
+                 /* Empty tuple is tuple literal */
+                 if (janet_tuple_length(tup) == 0) {
+-                    ret = janetc_cslot(janet_wrap_tuple(janet_tuple_n(NULL, 0)));
++                    /* CLARET: this test precedes the bracket test upstream, so
++                     * an empty bracket tuple would otherwise compile to (). */
++                    if (janetc_claret() && (janet_tuple_flag(tup) & JANET_TUPLE_FLAG_BRACKETCTOR)) {
++                        ret = janetc_claret_ctor(opts, cfun_persimm_vec, janetc_toslots(c, NULL, 0));
++                    } else {
++                        ret = janetc_cslot(janet_wrap_tuple(janet_tuple_n(NULL, 0)));
++                    }
+                 } else if (janet_tuple_flag(tup) & JANET_TUPLE_FLAG_BRACKETCTOR) { /* [] tuples are not function call */
+                     ret = janetc_tuple(opts, x);
+                 } else {
+@@ -947,7 +1003,11 @@
+                 ret = janetc_array(opts, x);
+                 break;
+             case JANET_STRUCT:
+-                ret = janetc_tablector(opts, x, JOP_MAKE_STRUCT);
++                if (janetc_claret()) {
++                    ret = janetc_claret_ctor(opts, cfun_persimm_map, janetc_toslotskv(c, x));
++                } else {
++                    ret = janetc_tablector(opts, x, JOP_MAKE_STRUCT);
++                }
+                 break;
+            case JANET_TABLE:
+                ret = janetc_tablector(opts, x, JOP_MAKE_TABLE);
+--- a/src/core/specials.c
++++ b/src/core/specials.c
+@@ -45,7 +45,19 @@ static JanetSlot janetc_splice(JanetFopts opts, int32_t argn, const Janet *argv)
+         janetc_cerror(opts.compiler, "expected 1 argument to splice");
+         return janetc_cslot(janet_wrap_nil());
+     }
+-    ret = janetc_value(opts, argv[0]);
++    if (janet_truthy(janet_dyn("claret"))) {
++        /* CLARET. JOP_PUSH_ARRAY requires Janet's contiguous indexed view.
++         * Compile a call to the prelude boundary helper before marking the
++         * result as spliced. Doing this here, rather than in the reader,
++         * preserves quoted AST and also covers splice forms emitted by
++         * macros. */
++        Janet *call = janet_tuple_begin(2);
++        call[0] = janet_csymbolv("claret/to-indexed");
++        call[1] = argv[0];
++        ret = janetc_value(opts, janet_wrap_tuple(janet_tuple_end(call)));
++    } else {
++        ret = janetc_value(opts, argv[0]);
++    }
+     ret.flags |= JANET_SLOT_SPLICED;
+     return ret;
+ }
+--- a/src/core/pp.c
++++ b/src/core/pp.c
+@@ -490,5 +490,122 @@ static const char *janet_pretty_colors[] = {
+ #define JANET_PRETTY_DICT_KEYSORT_LIMIT 2000
+ #define JANET_PRETTY_ARRAY_LIMIT 160
+-
++
++/* CLARET. Keep Janet's pretty-printing machinery -- depth, truncation,
++ * indentation, colours and cycle detection -- while changing the collection
++ * notation selected by a Claret compilation environment. */
++static void janet_pretty_one(struct pretty *S, Janet x, int is_dict_value);
++
++static int claret_pretty_mode(void) {
++    return janet_truthy(janet_dyn("claret"));
++}
++
++static int claret_persimmon_kind(Janet x) {
++    if (!janet_checktype(x, JANET_ABSTRACT)) return 0;
++    const char *name = janet_abstract_type(janet_unwrap_abstract(x))->name;
++    if (!strcmp(name, "persimmon/vector")) return 1;
++    if (!strcmp(name, "persimmon/list")) return 2;
++    if (!strcmp(name, "persimmon/map")) return 3;
++    if (!strcmp(name, "persimmon/set")) return 4;
++    return 0;
++}
++
++static int claret_pretty_compare(const void *lhs, const void *rhs) {
++    return janet_compare(*(const Janet *)lhs, *(const Janet *)rhs);
++}
++
++static JanetArray *claret_pretty_items(Janet x, int sort) {
++    JanetArray *items = janet_array(janet_length(x));
++    janet_gcroot(janet_wrap_array(items));
++    Janet key = janet_wrap_nil();
++    while (!janet_checktype((key = janet_next(x, key)), JANET_NIL)) {
++        janet_array_push(items, janet_get(x, key));
++    }
++    if (sort && items->count > 1) {
++        qsort(items->data, (size_t)items->count, sizeof(Janet), claret_pretty_compare);
++    }
++    return items;
++}
++
++static void claret_pretty_sequence(struct pretty *S, Janet x, int kind,
++                                   int is_dict_value) {
++    const char *start = kind == 1 ? "[" : kind == 2 ? "#list [" : "#{";
++    char end = kind == 4 ? '}' : ']';
++    JanetArray *items = claret_pretty_items(x, kind == 4);
++    int32_t len = items->count;
++    janet_buffer_push_cstring(S->buffer, start);
++    S->depth--;
++    S->indent += 2;
++    if (S->depth == 0) {
++        janet_buffer_push_cstring(S->buffer, "...");
++    } else {
++        if (is_dict_value && len >= JANET_PRETTY_IND_ONELINE) print_newline(S, 0);
++        if (len > JANET_PRETTY_ARRAY_LIMIT && !(S->flags & JANET_PRETTY_NOTRUNC)) {
++            for (int32_t i = 0; i < 3; i++) {
++                if (i) print_newline(S, 0);
++                janet_pretty_one(S, items->data[i], 0);
++            }
++            print_newline(S, 0);
++            janet_buffer_push_cstring(S->buffer, "...");
++            for (int32_t i = len - 3; i < len; i++) {
++                print_newline(S, 0);
++                janet_pretty_one(S, items->data[i], 0);
++            }
++        } else {
++            for (int32_t i = 0; i < len; i++) {
++                if (i) print_newline(S, len < JANET_PRETTY_IND_ONELINE);
++                janet_pretty_one(S, items->data[i], 0);
++            }
++        }
++    }
++    S->indent -= 2;
++    S->depth++;
++    janet_buffer_push_u8(S->buffer, end);
++    janet_gcunroot(janet_wrap_array(items));
++}
++
++static void claret_pretty_map(struct pretty *S, Janet x, int is_dict_value) {
++    JanetArray *keys = janet_array(janet_length(x));
++    janet_gcroot(janet_wrap_array(keys));
++    Janet key = janet_wrap_nil();
++    while (!janet_checktype((key = janet_next(x, key)), JANET_NIL)) {
++        janet_array_push(keys, key);
++    }
++    if (keys->count > 1) {
++        qsort(keys->data, (size_t)keys->count, sizeof(Janet), claret_pretty_compare);
++    }
++    int32_t len = keys->count;
++    int32_t shown = len;
++    int truncated = 0;
++    if (shown > JANET_PRETTY_DICT_LIMIT && !(S->flags & JANET_PRETTY_NOTRUNC)) {
++        shown = JANET_PRETTY_DICT_LIMIT;
++        truncated = 1;
++    }
++    janet_buffer_push_u8(S->buffer, '{');
++    S->depth--;
++    S->indent += 2;
++    if (S->depth == 0) {
++        janet_buffer_push_cstring(S->buffer, "...");
++    } else {
++        if (!(S->flags & JANET_PRETTY_ONELINE) && len >= JANET_PRETTY_DICT_ONELINE)
++            janet_buffer_push_u8(S->buffer, ' ');
++        if (is_dict_value && len >= JANET_PRETTY_DICT_ONELINE) print_newline(S, 0);
++        for (int32_t i = 0; i < shown; i++) {
++            if (i) print_newline(S, len < JANET_PRETTY_DICT_ONELINE);
++            Janet k = keys->data[i];
++            janet_pretty_one(S, k, 0);
++            janet_buffer_push_u8(S->buffer, ' ');
++            janet_pretty_one(S, janet_get(x, k), 1);
++        }
++        if (truncated) {
++            print_newline(S, 0);
++            janet_buffer_push_cstring(S->buffer, "...");
++        }
++    }
++    S->indent -= 2;
++    S->depth++;
++    janet_buffer_push_u8(S->buffer, '}');
++    janet_gcunroot(janet_wrap_array(keys));
++}
++
+ /* Helper for pretty printing */
+ static void janet_pretty_one(struct pretty *S, Janet x, int is_dict_value) {
+@@ -518,5 +635,15 @@ static void janet_pretty_one(struct pretty *S, Janet x, int is_dict_value) {
+-
++
+     switch (janet_type(x)) {
+         default: {
++            if (claret_pretty_mode()) {
++                int kind = claret_persimmon_kind(x);
++                if (kind == 3) {
++                    claret_pretty_map(S, x, is_dict_value);
++                    break;
++                } else if (kind) {
++                    claret_pretty_sequence(S, x, kind, is_dict_value);
++                    break;
++                }
++            }
+             const char *color = janet_pretty_colors[janet_type(x)];
+             if (color && (S->flags & JANET_PRETTY_COLOR)) {
+@@ -525,8 +652,12 @@ static void janet_pretty_one(struct pretty *S, Janet x, int is_dict_value) {
+             }
+             if (janet_checktype(x, JANET_BUFFER) && janet_unwrap_buffer(x) == S->buffer) {
+                 janet_buffer_ensure(S->buffer, S->buffer->count + S->bufstartlen * 4 + 3, 1);
+-                janet_buffer_push_u8(S->buffer, '@');
++                janet_buffer_push_u8(S->buffer, claret_pretty_mode() ? '!' : '@');
+                 janet_escape_string_impl(S->buffer, S->buffer->data, S->bufstartlen);
++            } else if (claret_pretty_mode() && janet_checktype(x, JANET_BUFFER)) {
++                JanetBuffer *value = janet_unwrap_buffer(x);
++                janet_buffer_push_u8(S->buffer, '!');
++                janet_escape_string_impl(S->buffer, value->data, value->count);
+             } else {
+                 janet_description_b(S->buffer, x);
+             }
+@@ -540,8 +671,13 @@ static void janet_pretty_one(struct pretty *S, Janet x, int is_dict_value) {
+             const Janet *arr = NULL;
+             int isarray = janet_checktype(x, JANET_ARRAY);
+             janet_indexed_view(x, &arr, &len);
+-            int hasbrackets = !isarray && (janet_tuple_flag(arr) & JANET_TUPLE_FLAG_BRACKETCTOR);
+-            const char *startstr = isarray ? "@[" : hasbrackets ? "[" : "(";
++            int isclaret = claret_pretty_mode();
++            int hasbrackets = !isarray &&
++                              (janet_tuple_flag(arr) & JANET_TUPLE_FLAG_BRACKETCTOR);
++            const char *startstr = isclaret
++                                   ? (isarray ? "![" : "#tuple [")
++                                   : (isarray ? "@[" : hasbrackets ? "[" : "(");
+             const char endchar = isarray ? ']' : hasbrackets ? ']' : ')';
++            const char claret_endchar = ']';
+             janet_buffer_push_cstring(S->buffer, startstr);
+             S->depth--;
+@@ -576,6 +712,6 @@ static void janet_pretty_one(struct pretty *S, Janet x, int is_dict_value) {
+             }
+             S->indent -= 2;
+             S->depth++;
+-            janet_buffer_push_u8(S->buffer, endchar);
++            janet_buffer_push_u8(S->buffer, isclaret ? claret_endchar : endchar);
+             break;
+         }
+@@ -587,6 +723,7 @@ static void janet_pretty_one(struct pretty *S, Janet x, int is_dict_value) {
+             if (istable) {
+                 JanetTable *t = janet_unwrap_table(x);
+                 JanetTable *proto = t->proto;
+-                janet_buffer_push_cstring(S->buffer, "@");
+-                if (NULL != proto) {
++                int isclaret = claret_pretty_mode();
++                janet_buffer_push_cstring(S->buffer, isclaret ? "!" : "@");
++                if (!isclaret && NULL != proto) {
+                     Janet name = janet_table_get(proto, janet_ckeywordv("_name"));
+@@ -601,5 +737,7 @@ static void janet_pretty_one(struct pretty *S, Janet x, int is_dict_value) {
+                         }
+                     }
+                 }
++            } else if (claret_pretty_mode()) {
++                janet_buffer_push_cstring(S->buffer, "#struct ");
+             } else {
+                 JanetStruct st = janet_unwrap_struct(x);
+--- a/src/core/corelib.c
++++ b/src/core/corelib.c
+@@ -25,6 +25,7 @@
+ #include <janet.h>
+ #include <math.h>
+ #include "compile.h"
++#include "../persimmon/src/bind/janet/wrapper.h"
+ #include "state.h"
+ #include "util.h"
+ #include "fiber.h"
+@@ -1127,6 +1128,52 @@
+         JANET_REG_END
+     };
+     janet_core_cfuns_ext(env, NULL, corelib_cfuns);
++    /* CLARET. Persimmon lives in the core because the compiler needs its
++     * constructors at compile time, which is far too early for `import`.
++     *
++     * `[]` and `{}` need no binding at all — the compiler reaches those
++     * constructors as C symbols. Everything else does: `#{}` and `#list` are
++     * constructor calls the reader emits, and a program wants `conj`, `assoc`,
++     * `into` and the transients by name.
++     *
++     * They cannot simply be defined into the core env, because
++     * janet_cfuns_ext defines the *unprefixed* name: of Persimmon's exports,
++     * `map` and `has-key?` would land on top of Janet's own, and `set`, `list`
++     * and `vec` would claim names Janet leaves free but Claret should not
++     * spend. So the bindings are made once into a scratch table and copied
++     * across under `persimmon/`, which also means a function added to
++     * Persimmon later needs nothing here. Registration is done once because
++     * janet_registry_put appends without checking, while the copy runs for
++     * every environment janet_load_libs is given. */
++    {
++        static JanetTable *claret_scratch = NULL;
++        if (NULL == claret_scratch) {
++            persimm_register_type(env);
++            claret_scratch = janet_table(32);
++            janet_gcroot(janet_wrap_table(claret_scratch));
++            persimm_register_functions(claret_scratch);
++        }
++        for (int32_t i = 0; i < claret_scratch->capacity; i++) {
++            const JanetKV *kv = claret_scratch->data + i;
++            if (janet_checktype(kv->key, JANET_NIL)) continue;
++            const uint8_t *bare = janet_unwrap_symbol(kv->key);
++            const uint8_t *full = janet_formatc("persimmon/%s", (const char *)bare);
++            Janet sym = janet_wrap_symbol(janet_symbol(full, janet_string_length(full)));
++            /* janet_load_libs serves two jobs, which is why janet_core_cfuns_ext
++             * has two variants: at bootstrap it fills the core environment,
++             * where a binding is an entry table, and at runtime it fills the
++             * dictionary that resolves symbols while the core image is
++             * unmarshalled, which wants the bare value. Storing an entry in
++             * the second yields a binding whose value is a binding. */
++#ifdef JANET_BOOTSTRAP
++            janet_table_put(env, sym, kv->value);
++#else
++            janet_table_put(env, sym,
++                            janet_table_get(janet_unwrap_table(kv->value),
++                                            janet_ckeywordv("value")));
++#endif
++        }
++    }
+     janet_lib_io(env);
+     janet_lib_math(env);
+     janet_lib_array(env);

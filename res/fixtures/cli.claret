@@ -1,0 +1,8 @@
+; Executed by test/cli.janet through the embedded Claret entry point.
+
+(import ./modules/stock :as stock)
+
+(defn main [& args]
+  (print (type [1, 2, 3])
+         " " (type stock/tuple)
+         " " (string/join args ",")))

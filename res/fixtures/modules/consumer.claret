@@ -1,0 +1,10 @@
+; A Claret module importing Janet. The Janet module itself stays stock, while
+; the bracket tuple emitted by its macro is compiled at this Claret call site.
+
+(import ./stock :as stock)
+
+(def stock-tuple stock/tuple)
+(def stock-struct stock/struct)
+(def generated (stock/emit-vector))
+(def macro-spliced [0, (stock/emit-splice generated), 4])
+(def summed (stock/sum [10, 20, 30]))
