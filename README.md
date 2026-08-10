@@ -160,17 +160,17 @@ Claret code. Dynamic constructors are `vector`, `list`, `hash-map`, and
 `hash-set`, with explicit forms `claret/vector`, `claret/list`,
 `claret/hash-map`, and `claret/set`. For example:
 
-```janet
+```clojure
 (into [] (range 5))
 (claret/assoc {:name "Janet"} :name "Claret")
 ```
 
 `type` also makes the ownership boundary explicit in Claret code:
 
-```janet
-(type [1, 2, 3])        # :claret/vector
-(type ![1, 2, 3])       # :janet/array
-(janet/type [1, 2, 3])  # :persimmon/vector — the underlying runtime name
+```clojure
+(type [1, 2, 3])        ;; => :claret/vector
+(type ![1, 2, 3])       ;; => :janet/array
+(janet/type [1, 2, 3])  ;; => :persimmon/vector — the underlying runtime name
 ```
 
 Persimmon-backed language types are reported under `:claret/`, Janet's native
